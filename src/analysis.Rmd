@@ -1,0 +1,271 @@
+---
+title: "Homogenización de la infllación"
+author: "María Harfush"
+date: "2025-04-16"
+output: html_document
+---
+```{r}
+#install.packages("KFAS")
+library(KFAS)
+library(tidyverse)
+library(readxl)
+library(lubridate)
+library(ggplot2)
+library(dplyr)
+library(writexl)
+library(zoo)
+library(tidyr)
+library(purrr)
+```
+#Descarga de las bases de datos
+```{r}
+leer_hoja <- function(sheet_name, range=range) 
+{
+  read_excel("../data/raw/inflation_trends.xlsx",
+             sheet = sheet_name,
+             col_names = TRUE,
+             col_types = NULL,
+             na = c("", "N/E", "NA"),
+             trim_ws = TRUE,
+             range = range)
+}
+sheets <- list(
+  list(name = "MEX", range = NULL),
+  list(name = "ZE", range = NULL),
+  list(name = "CAN", range = NULL),
+  list(name = "SW", range = NULL),
+  list(name = "SWT", range = NULL),
+  list(name = "PRU", range = NULL),
+  list(name = "NOR", range = NULL),
+  list(name = "UK", range = NULL),
+  list(name = "JPN", range = NULL),
+  list(name = "BRZ", range = NULL),
+  list(name = "COL", range = NULL),
+  list(name = "CHL", range = NULL),
+  list(name = "USA", range = NULL))
+sheets_data <- list()
+for (sheet in sheets)
+{
+  sheets_data[[sheet$name]] <- leer_hoja(sheet$name, range = sheet$range)
+}
+MEX_G <- sheets_data[["MEX"]]
+ZE_G <- sheets_data[["ZE"]]
+CAN_G <- sheets_data[["CAN"]]
+SW_G <- sheets_data[["SW"]]
+SWT_G <- sheets_data[["SWT"]]
+PRU_G <- sheets_data[["PRU"]]
+NOR_G <- sheets_data[["NOR"]]
+UK_G <- sheets_data[["UK"]]
+JPN_G <- sheets_data[["JPN"]]
+BRZ_G <- sheets_data[["BRZ"]]
+COL_G <- sheets_data[["COL"]]
+CHL_G <- sheets_data[["CHL"]]
+USA_G <- sheets_data[["USA"]]
+
+tail(USA_G)
+tail(MEX_G)
+```
+#Estructura de la base de datos para modelo estructural de series de tiempo
+```{r setup, include=FALSE}
+paises <- c("MEX", "USA", "ZE", "CAN", "SW", "SWT", "PRU", "NOR", 
+            "UK", "JPN", "BRZ", "COL", "CHL")
+
+leer_hoja_wide <- function(sheet_name) {
+  df <- read_excel("../data/raw/inflation_trends.xlsx",
+                   sheet = sheet_name,
+                   col_names = TRUE,
+                   na = c("", "N/E", "NA")) %>%
+    select(date = 1, !!sheet_name := 2) %>% 
+    mutate(date = as.Date(as.yearmon(date, "%b-%y")))
+  return(df)
+}
+
+lista_series <- map(paises, leer_hoja_wide)
+inflacion_wide <- reduce(lista_series, full_join, by = "date") %>%
+  arrange(date)
+
+view(inflacion_wide)
+```
+
+## 2.  Especificar y estimar el modelo multivariado con tendencia y ciclo - proceso escalonado de fallback
+
+```{r}
+df_clean <- inflacion_wide
+df <- df_clean %>% filter(date >= as.Date("1990-01-01"))
+paises <- names(df)[-1]
+
+tendencias_lista <- list()
+fails <- matrix(0, nrow = length(paises), ncol = 5)
+rownames(fails) <- paises
+colnames(fails) <- c("Tendencia + Ciclo", "Solo Tendencia", "Tendencia fija", "STL", "Longitud válida")
+
+for (pais in paises) {
+  cat("\n--- Estimando para:", pais, "---\n")
+  serie <- df %>% select(date, !!pais) %>% drop_na()
+  if (nrow(serie) < 24) next
+  
+  ts_serie <- ts(serie[[pais]], start = c(1990, 1), frequency = 12)
+  tendencia <- NULL
+
+  # 1. Tendencia + Ciclo
+  modelo1 <- tryCatch({
+    SSModel(ts_serie ~ 
+              SSMtrend(degree = 1, Q = list(matrix(NA))) +
+              SSMcycle(period = 12, Q = list(matrix(NA))), 
+            H = matrix(NA))
+  }, error = function(e) NULL)
+
+  if (!is.null(modelo1)) {
+    fit1 <- tryCatch(fitSSM(modelo1, inits = rep(log(0.01), 3), method = "BFGS"), error = function(e) NULL)
+    if (!is.null(fit1)) {
+      kfs1 <- tryCatch(KFS(fit1$model, smoothing = "state"), error = function(e) NULL)
+      if (!is.null(kfs1)) {
+        tendencia <- tryCatch(kfs1$alphahat[, 1], error = function(e) NULL)
+        if (!is.null(tendencia)) {
+          fails[pais, "Tendencia + Ciclo"] <- 1
+        }
+      }
+    }
+  }
+
+  # 2. Solo Tendencia
+  if (is.null(tendencia)) {
+    modelo2 <- tryCatch({
+      SSModel(ts_serie ~ SSMtrend(degree = 1, Q = list(matrix(NA))), H = matrix(NA))
+    }, error = function(e) NULL)
+
+    if (!is.null(modelo2)) {
+      fit2 <- tryCatch(fitSSM(modelo2, inits = rep(log(0.01), 2), method = "BFGS"), error = function(e) NULL)
+      if (!is.null(fit2)) {
+        kfs2 <- tryCatch(KFS(fit2$model, smoothing = "state"), error = function(e) NULL)
+        if (!is.null(kfs2)) {
+          tendencia <- tryCatch(kfs2$alphahat[, 1], error = function(e) NULL)
+          if (!is.null(tendencia)) {
+            fails[pais, "Solo Tendencia"] <- 1
+          }
+        }
+      }
+    }
+  }
+
+  # 3. Tendencia Fija
+  if (is.null(tendencia)) {
+    modelo3 <- tryCatch({
+      SSModel(ts_serie ~ SSMtrend(degree = 1, Q = list(matrix(0))), H = matrix(NA))
+    }, error = function(e) NULL)
+
+    if (!is.null(modelo3)) {
+      fit3 <- tryCatch(fitSSM(modelo3, inits = log(0.01), method = "BFGS"), error = function(e) NULL)
+      if (!is.null(fit3)) {
+        kfs3 <- tryCatch(KFS(fit3$model, smoothing = "state"), error = function(e) NULL)
+        if (!is.null(kfs3)) {
+          tendencia <- tryCatch(kfs3$alphahat[, 1], error = function(e) NULL)
+          if (!is.null(tendencia)) {
+            fails[pais, "Tendencia fija"] <- 1
+          }
+        }
+      }
+    }
+  }
+
+  # 4. STL (alternativa determinista)
+  if (is.null(tendencia)) {
+    tendencia <- tryCatch({
+      ts_serie - stl(ts_serie, s.window = "periodic")$time.series[, "seasonal"]
+    }, error = function(e) NULL)
+    if (!is.null(tendencia)) {
+      fails[pais, "STL"] <- 1
+    }
+  }
+
+  # Validación final
+  if (!is.null(tendencia) && length(tendencia) == nrow(serie)) {
+    fails[pais, "Longitud válida"] <- 1
+    tendencias_lista[[pais]] <- tendencia
+    cat("Modelo exitoso en nivel:", which(fails[pais, 1:4] == 1), "\n")
+  } else {
+    cat("Ningún modelo funcionó para", pais, "\n")
+  }
+}
+
+# --- Paso 3: Matriz de fallos y nivel exitoso ---
+fails_df <- as.data.frame(fails) %>% 
+  tibble::rownames_to_column("pais") %>%
+  mutate(nivel_exitoso = apply(select(., -pais, -`Longitud válida`), 1, function(row) {
+    match(1, row)
+  })) %>%
+  relocate(pais)
+
+# --- Paso 4: Crear df_tendencias solo con países exitosos y completos ---
+# Obtener longitud más común
+longitudes <- sapply(tendencias_lista, length)
+longitud_deseada <- max(longitudes)
+
+# Filtrar países que llegaron al final y tienen esa longitud
+paises_exitosos <- fails_df %>%
+  filter(`Longitud válida` == 1) %>%
+  pull(pais)
+
+paises_exitosos_filtrados <- paises_exitosos[longitudes[paises_exitosos] == longitud_deseada]
+
+df_tendencias <- as.data.frame(tendencias_lista[paises_exitosos_filtrados])
+df_tendencias$date <- seq(as.Date("1990-01-01"), by = "month", length.out = longitud_deseada)
+
+df_tendencias_long <- pivot_longer(df_tendencias, -date, names_to = "pais", values_to = "tendencia")
+
+head(df_tendencias_long)
+```
+
+
+```{r}
+
+tendencias_pre2020 <- df_tendencias %>%
+  filter(date < as.Date("2020-01-01")) %>%
+  select(-date)
+
+tendencias_post2020 <- df_tendencias %>%
+  filter(date >= as.Date("2020-01-01")) %>%
+  select(-date)
+
+cor_pre2020 <- cor(tendencias_pre2020, use = "pairwise.complete.obs")
+cor_post2020 <- cor(tendencias_post2020, use = "pairwise.complete.obs")
+
+promedio_cor <- function(mat) {
+  mean(mat[lower.tri(mat)], na.rm = TRUE)
+}
+
+prom_pre <- promedio_cor(cor_pre2020)
+prom_post <- promedio_cor(cor_post2020)
+
+cat("Correlación promedio entre tendencias:\n")
+cat("   Pre-2020:", round(prom_pre, 3), "\n")
+cat("   Post-2020:", round(prom_post, 3), "\n")
+
+```
+
+## 3. 
+
+```{r pressure, echo=FALSE}
+graficar_correlacion <- function(mat, titulo) {
+  melt_mat <- melt(mat)
+  ggplot(melt_mat, aes(x = Var1, y = Var2, fill = value)) +
+    geom_tile(color = "white") +
+    geom_text(
+      data = subset(melt_mat, round(value, 2) != 1),
+      aes(label = round(value, 2)),
+      size = 3
+    ) +
+    scale_fill_gradient2(low = "red2", high = "springgreen4", mid = "white", midpoint = 0.7, limit = c(0, 1)) +
+    labs(title = titulo, x = "", y = "", fill = "Corr", size = 2.5) +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1),
+          axis.text.y = element_text(size = 9))
+}
+
+# Graficar correlaciones
+graficar_correlacion(cor_pre2020, "Correlación entre tendencia inflacionaria - Pre 2020")
+graficar_correlacion(cor_post2020, "Correlación entre tendencia inflacionaria - Post 2020")
+
+```
+
+Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
